@@ -31,10 +31,14 @@ One shape does NOT fit, and it is the reason this file is not a thin wrapper
 -------------------------------------------------------------------------------
 The protocol is client -> volume -> **client** -> volume:
 
-  1. trainer prepares version N, pinning its source regions      (client)
-  2. generator quiesces and RDMA-pulls into HBM, staying quiesced (volume)
-  3. trainer releases its source, once every rank has ACKed       (client)
-  4. generator commits and resumes admitting requests             (volume)
+  0. generator binds a refit session and publishes its HBM manifests (volume, ONCE)
+  1. trainer prepares version N, pinning and fencing its source regions (client)
+  2. generator quiesces and RDMA-pulls into HBM, staying quiesced     (volume)
+  3. trainer releases its source, once every rank has ACKed           (client)
+  4. generator commits and resumes admitting requests                 (volume)
+
+Step 0 is the handshake and happens once per session, not once per version -- binding is not
+idempotent across versions. Steps 1-4 repeat per version.
 
 Step 3 must precede step 4: committing first would let the engine serve a request from
 weights whose source is about to be freed, and releasing after commit would mean the source
@@ -222,6 +226,7 @@ class NeuronEFATransportBuffer(TransportBuffer):
         self._consumer_ids: tuple[str, ...] = ()
         self._replica_index: int = 0
         self._slot: int = 0
+        self._session_bound: bool = False
         self.policy_version: int | None = None
 
         # Filled in as the bracket progresses. Kept as instance state because the buffer is
@@ -242,12 +247,19 @@ class NeuronEFATransportBuffer(TransportBuffer):
         consumer_ids: list[str] | tuple[str, ...],
         replica_index: int = 0,
         slot: int = 0,
+        session_bound: bool = False,
     ) -> None:
         """Bind one version, for one generator replica.
 
         ``consumer_ids`` must name that replica's ranks exactly. They are checked on the wire
         by the receiver, so a set belonging to another replica is rejected rather than
         silently writing to the wrong destinations.
+
+        ``session_bound`` says the refit session for this replica has already been established
+        by an earlier sync. Pass True for every version after the first: binding is a ONE-TIME
+        operation on the engine, and repeating it with a different version is not idempotent --
+        it requires cold actor reconstruction. Getting this wrong does not corrupt weights, it
+        refuses to sync at all.
         """
         if not isinstance(policy_version, int) or isinstance(policy_version, bool):
             raise TypeError(f"policy_version must be an int, got {policy_version!r}")
@@ -272,53 +284,44 @@ class NeuronEFATransportBuffer(TransportBuffer):
         self._consumer_ids = tuple(consumer_ids)
         self._replica_index = replica_index
         self._slot = slot
+        self._session_bound = session_bound
 
     # ------------------------------------------------------------------
     # Client side
     # ------------------------------------------------------------------
     def requires_handshake(self, requests: list[Request]) -> bool:
-        """Always. The generator's HBM addresses are not known until it publishes them.
+        """Once per session, not once per version.
 
-        Unlike an RDMA transport over host memory, there is no local buffer to register and
-        no address the client can compute for itself.
+        The handshake is the engine BINDING a refit session and publishing its HBM
+        destinations. That is a one-time operation: repeating it with a different version is
+        not idempotent and demands cold actor reconstruction. So the first sync handshakes and
+        every later one is told ``session_bound=True``.
+
+        There is still nothing the client could compute for itself -- unlike an RDMA transport
+        over host memory there is no local buffer to register -- which is why the first sync
+        cannot skip it.
         """
-        return True
+        return not self._session_bound
 
     async def _pre_handshake(self) -> None:
-        """Pin the trainer's source regions for this version.
+        """Nothing to allocate locally.
 
-        Runs before the volume is contacted, and that order is required: the generator's
-        manifests describe where bytes land, but nothing may be authorized to read the source
-        until the source exists and is pinned.
+        The counterpart RDMA transports register a local buffer here. There is none: the
+        source is the trainer's exported EFA slab and the destination is the generator's HBM,
+        so no host memory participates in the transfer.
         """
-        source = self._require_source()
-        version = self._require_version()
-        attempt_id, manifests = await source.prepare_version(
-            version,
-            self._replica_index,
-        )
-        if not isinstance(attempt_id, str) or not attempt_id:
-            raise RuntimeError(
-                f"trainer returned no attempt_id for version {version}; without one a stale "
-                "manifest could be used for this transfer"
-            )
-        if not manifests:
-            raise RuntimeError(
-                f"trainer returned no source manifests for version {version}"
-            )
-        self.attempt_id = attempt_id
-        self.manifests = list(manifests)
+        return None
 
     async def _post_handshake(
         self,
         handshake_results: list[Any],
         requests: list[Request],
     ) -> None:
-        """Keep the generator's published layout, then authorize its ranks to read.
+        """Validate the layout the generator published, before anything is pinned to it.
 
-        The generator's response carries its per-rank HBM manifests and the layout digests.
-        It does NOT carry the attempt id -- that is minted by the trainer in
-        ``_pre_handshake`` -- so this does not look for one.
+        The response carries the per-rank HBM manifests and the layout digests. It does NOT
+        carry an attempt id -- that is minted per version by the trainer in ``_pre_put_hook``
+        -- so this does not look for one.
         """
         result = self._single_handshake_result(handshake_results)
         self.volume_handshake = result
@@ -346,17 +349,38 @@ class NeuronEFATransportBuffer(TransportBuffer):
                 "session must be rebuilt; reusing it would write into regions described by "
                 "another trainer's manifests"
             )
+        self._session_bound = True
 
-        await self._require_source().begin_pull(
-            self._require_version(),
-            self._require_attempt_id(),
+    async def _pre_put_hook(self, requests: list[Request]) -> None:
+        """Pin the trainer's source for this version, then authorize the reader.
+
+        Per VERSION, unlike the handshake. Both steps live here because the order between them
+        is required and neither may outlive a failed put: nothing can be authorized to read a
+        source that is not yet pinned, and a fence taken before the regions exist would name
+        the wrong addresses.
+        """
+        source = self._require_source()
+        version = self._require_version()
+
+        attempt_id, manifests = await source.prepare_version(version, self._replica_index)
+        if not isinstance(attempt_id, str) or not attempt_id:
+            raise RuntimeError(
+                f"trainer returned no attempt_id for version {version}; without one a stale "
+                "manifest could be used for this transfer"
+            )
+        if not manifests:
+            raise RuntimeError(
+                f"trainer returned no source manifests for version {version}"
+            )
+        self.attempt_id = attempt_id
+        self.manifests = list(manifests)
+
+        await source.begin_pull(
+            version,
+            attempt_id,
             list(self._consumer_ids),
             self._replica_index,
         )
-
-    async def _pre_put_hook(self, requests: list[Request]) -> None:
-        """Nothing to stage locally: the source is already pinned and fenced."""
-        return None
 
     async def _post_request_success(self) -> None:
         """Release the trainer's source, then let the generator commit and resume.

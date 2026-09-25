@@ -201,8 +201,8 @@ async def test_full_bracket_runs_in_protocol_order():
     await buffer.put_to_storage_volume([Request(key="policy")])
 
     assert calls == [
-        "prepare(v0,r0)",
         "ts_handshake(gen-0d6d202f,v=-1)",
+        "prepare(v0,r0)",
         "begin_pull(v0,attempt-7cc2b357,n=8)",
         "ts_put(v0,attempt-7cc2b357,slot=0)",
         "release(v0,attempt-7cc2b357)",
@@ -229,14 +229,16 @@ async def test_source_is_released_before_the_generator_commits():
 
 
 @pytest.mark.asyncio
-async def test_source_is_pinned_before_the_volume_is_contacted():
-    """Nothing may authorize a read of a source that does not exist yet."""
+async def test_source_is_pinned_and_fenced_before_any_pull():
+    """Nothing may read a source that is not yet pinned, or be fenced before it exists."""
     buffer, _trainer, _generator, calls = build(version=0)
 
     await buffer.put_to_storage_volume([Request(key="policy")])
 
-    assert calls.index("prepare(v0,r0)") < calls.index(
-        "ts_handshake(gen-0d6d202f,v=-1)"
+    assert (
+        calls.index("prepare(v0,r0)")
+        < calls.index("begin_pull(v0,attempt-7cc2b357,n=8)")
+        < calls.index("ts_put(v0,attempt-7cc2b357,slot=0)")
     )
 
 
@@ -267,10 +269,16 @@ async def test_consecutive_versions_advance_the_generator():
             source_generation=SOURCE_GENERATION,
             policy_version=version,
             consumer_ids=CONSUMER_IDS,
+            session_bound=version > 0,
         )
         await buffer.put_to_storage_volume([Request(key="policy")])
 
     assert generator.committed_version == 2
+    # Bound ONCE. Rebinding with a later version is not idempotent on the engine; it
+    # demands cold actor reconstruction, so a per-version handshake would refuse to sync.
+    assert [c for c in calls if c.startswith("ts_handshake")] == [
+        "ts_handshake(gen-0d6d202f,v=-1)"
+    ]
 
 
 # ----------------------------------------------------------------------
@@ -317,7 +325,7 @@ async def test_trainer_without_attempt_id_is_rejected():
     with pytest.raises(RuntimeError, match="no attempt_id"):
         await buffer.put_to_storage_volume([Request(key="policy")])
 
-    assert not any(call.startswith("ts_handshake") for call in calls)
+    assert not any(call.startswith("ts_put") for call in calls)
 
 
 @pytest.mark.asyncio
@@ -466,3 +474,26 @@ def test_fakes_satisfy_the_declared_protocols():
     calls: list[str] = []
     assert isinstance(FakeTrainer(calls), NeuronWeightSource)
     assert isinstance(FakeGenerator(calls), NeuronGeneratorVolume)
+
+
+@pytest.mark.asyncio
+async def test_session_bound_buffer_skips_the_handshake():
+    """Every version after the first. Rebinding is not idempotent on the engine."""
+    calls: list[str] = []
+    trainer = FakeTrainer(calls)
+    generator = FakeGenerator(calls)
+    generator.committed_version = 41
+    buffer = NeuronEFATransportBuffer(FakeStorageVolumeRef(FakeStorageVolume(generator)))
+    buffer.bind_sync(
+        source=trainer,
+        generator=generator,
+        source_generation=SOURCE_GENERATION,
+        policy_version=42,
+        consumer_ids=CONSUMER_IDS,
+        session_bound=True,
+    )
+
+    await buffer.put_to_storage_volume([Request(key="policy")])
+
+    assert not any(call.startswith("ts_handshake") for call in calls)
+    assert generator.committed_version == 42

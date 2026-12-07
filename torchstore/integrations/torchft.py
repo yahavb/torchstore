@@ -114,7 +114,9 @@ class _Link:
         self.slot_bytes = slot_bytes
         self.max_world = max_world
         total = slot_bytes * (1 + 2 * max_world)
-        self.arena = torch.zeros(total, dtype=torch.uint8, device=device)
+        # Zeroed on the host, then copied: neuronx-cc 2.29 (SDK 2.34) fails to compile
+        # an on-device fill of a uint8 tensor this large (BIR verification).
+        self.arena = torch.zeros(total, dtype=torch.uint8).to(device)
         _synchronize(device)
         self.name = f"torchstore-torchft-{os.getpid()}-{_uuid.uuid4().hex[:8]}"
         self.agent = nixl_agent(

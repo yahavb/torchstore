@@ -53,6 +53,17 @@ _VERIFY = os.environ.get("GRPO_NIXL_VERIFY", "0") == "1"
 _DEFAULT_PREFIX = "/var/grpo/nixl/v1.5.2/opt/nvidia/nvda_nixl"
 
 
+def _import_nixl() -> tuple[Any, Any] | None:
+    """NIXL's API from either package name: a CUDA-free source build installs nixl_cu12."""
+    for module in ("nixl._api", "nixl_cu12._api"):
+        try:
+            api = __import__(module, fromlist=["nixl_agent", "nixl_agent_config"])
+        except ImportError:
+            continue
+        return api.nixl_agent, api.nixl_agent_config
+    return None
+
+
 def _load_nixl() -> tuple[Any, Any]:
     """Import NIXL; if this process was spawned without its env, load it from the prefix.
 
@@ -60,12 +71,9 @@ def _load_nixl() -> tuple[Any, Any]:
     LD_LIBRARY_PATH, not the pod's, so fall back to the fixed build prefix: put its
     site-packages on sys.path and preload its libraries before the binding imports.
     """
-    try:
-        from nixl._api import nixl_agent, nixl_agent_config
-
-        return nixl_agent, nixl_agent_config
-    except ImportError:
-        pass
+    loaded = _import_nixl()
+    if loaded is not None:
+        return loaded
     import ctypes
     import glob
     import sys
@@ -87,9 +95,10 @@ def _load_nixl() -> tuple[Any, Any]:
         except OSError:
             pass  # a library whose own deps load later; the binding import decides
     sys.path.insert(0, site)
-    from nixl._api import nixl_agent, nixl_agent_config
-
-    return nixl_agent, nixl_agent_config
+    loaded = _import_nixl()
+    if loaded is None:
+        raise ImportError(f"neither nixl nor nixl_cu12 imports from {site}")
+    return loaded
 
 
 def _device_va(tensor: torch.Tensor) -> int:

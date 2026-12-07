@@ -14,11 +14,12 @@ import time
 from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
 
-from monarch.actor import (  # type: ignore[import-untyped]
-    Actor,
-    concurrent_endpoint,
-    endpoint,
-)
+from monarch.actor import Actor, endpoint  # type: ignore[import-untyped]
+
+try:
+    from monarch.actor import concurrent_endpoint  # type: ignore[import-untyped]
+except ImportError:  # older monarch (the GRPO venvs): serial endpoints, same semantics
+    concurrent_endpoint = endpoint
 
 from torchstore.strategy import TorchStoreStrategy
 from ._model import KeyRegistration, Registrations
